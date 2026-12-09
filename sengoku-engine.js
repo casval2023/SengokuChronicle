@@ -1,28 +1,182 @@
-import {houses,castles,roads} from './world.js';
-import {createRoster,AB} from './roster.js?v=030';
-import {rng,hash,clamp,empty,simulateGame,liveGame,verifyGame} from './engine.js?v=032e';
-export {houses,roads};
-const clone=structuredClone;
-const styles={gun:['arm','velocity'],horse:['speed','stamina'],tech:['contact','eye','control','break'],def:['field','catch','control'],power:['power','arm','stamina']};
-const positions=['C','1B','2B','3B','SS','LF','CF','RF'];
-const special={鈴木重秀:{velocity:163,control:100,stamina:83,break:12},伊達政宗:{velocity:157,control:80,stamina:82,break:14},山県昌景:{speed:102},服部半蔵:{speed:110,field:105},島左近:{power:90}};
-function roster(seed){const base=Object.values(createRoster()).filter(p=>p.team==='sg'),lookup=new Map(base.map(p=>[p.name,p])),players={};for(const h of houses){const r=rng(hash(seed+'/'+h.id)),names=[...h.names];const all=Array.from({length:24},(_,i)=>{const name=names[i]??`架空家臣${String(i+1).padStart(2,'0')}`,old=lookup.get(name);const p=old?clone(old):clone(base[i%base.length]);p.id=h.id+'-'+(i+1);p.team=h.id;p.name=name;p.number=i+1;p.active=true;p.entry=1;if(!old){const b=names[i]?69:49+(h.fertility+h.commerce)/18;p.age=18+Math.floor(r()*16);p.ratings=Object.fromEntries(AB.map(k=>[k,clamp(Math.round(b+r()*22-11+(styles[h.style].includes(k)?10:0)),25,110)]));p.potential=Object.fromEntries(AB.map(k=>[k,Math.min(120,p.ratings[k]+12+Math.floor(r()*15))]));p.positions=i>=16?{}:{[positions[i%8]]:100};p.pitch=i>=16?{velocity:Math.round(135+r()*14+(h.style==='gun'?7:0)),control:Math.round(b+r()*14),stamina:Math.round(b+r()*20),break:7+Math.floor(r()*9)}:null;p.pitchPotential=p.pitch?{velocity:Math.min(175,p.pitch.velocity+8),control:Math.min(120,p.pitch.control+18),stamina:Math.min(120,p.pitch.stamina+18),break:Math.min(35,p.pitch.break+8)}:null;p.role=i<20?'SP':i<23?'RP':'CL';p.trait=names[i]?h.style:'架空選手';p.trajectory=p.ratings.power>=90?4:p.ratings.power>=65?3:2;}
-const q=special[name];if(q){for(const k of AB)if(q[k]){p.ratings[k]=q[k];p.potential[k]=Math.max(p.potential[k],q[k]);}if(q.velocity){p.pitch={velocity:q.velocity,control:q.control,stamina:q.stamina,break:q.break};p.pitchPotential={velocity:Math.min(175,q.velocity+8),control:Math.min(120,q.control+15),stamina:Math.min(120,q.stamina+15),break:Math.min(35,q.break+8)};p.twoWay=true;p.role='SP';}}
-if(p.pitch&&Object.keys(p.positions).length)p.twoWay=true;return p;});for(const p of all)players[p.id]=p;}return players;}
-export function createState(selected='oda',seed=2026){if(!houses.some(h=>h.id===selected))throw Error('勢力不明');return {version:1,seed,selected,year:1,month:4,turn:0,serial:0,teams:houses,players:roster(seed),castles:clone(castles),lineups:Object.fromEntries(houses.map(h=>[h.id,{dh:'auto'}])),treasury:Object.fromEntries(houses.map(h=>[h.id,160+castles.filter(c=>c.owner===h.id).reduce((a,c)=>a+c.commerce,0)])),stats:{},yearStats:{},history:[],log:[],wars:[],pending:null,alliances:{},eventSettings:{effect:'standard'},focus:'contact'};}
+import {houses, castles, roads} from './world.js';
+import {AB} from './roster.js?v=030';
+import {rng, hash, empty, simulateGame, liveGame, verifyGame, teamPlayers} from './engine.js?v=032e';
+import {skillLabels} from './chronicle-events.js?v=032e';
+import {createPlayers, transferPlayer} from './sengoku-roster.js?v=012';
+
+export {houses, roads};
+
+export function createState(selected = 'oda', seed = 2026) {
+  if (!houses.some(h => h.id === selected)) throw Error('勢力不明');
+  return initializeProvisions({
+    version: 1, seed, selected, year: 1, month: 4, turn: 0, serial: 0,
+    teams: houses, players: createPlayers(seed), castles: structuredClone(castles),
+    lineups: Object.fromEntries(houses.map(h => [h.id, {dh: 'auto'}])),
+    treasury: Object.fromEntries(houses.map(h =>
+      [h.id, 160 + castles.filter(c => c.owner === h.id).reduce((a, c) => a + c.commerce, 0)])),
+    stats: {}, yearStats: {}, history: [], log: [], wars: [], pending: null, alliances: {},
+    eventSettings: {effect: 'standard'}, focus: 'contact',
+  });
+}
 export const holdings=(s,id)=>s.castles.filter(c=>c.owner===id);
 export const house=(id)=>houses.find(h=>h.id===id);
+
+export const castleHarvest = c => Math.floor((c.fertility + c.koku) / 20);
+export const provisionIncome = (s, id) => holdings(s, id).reduce((a, c) => a + castleHarvest(c), 0);
+export function initializeProvisions(s) {
+  s.provisions ??= Object.fromEntries(houses.map(h => [h.id, provisionIncome(s, h.id)]));
+  return s;
+}
+
+export const training = {gold: 40, provisions: 6, gain: 2};
+export const preparation = {gold: 25, provisions: 4, bonus: 4};
+const pitchSkills = ['velocity', 'control', 'stamina', 'break'];
+
+function spendingBlock(s, expense) {
+  if (s.treasury[s.selected] < expense.gold) return '資金不足';
+  if (s.provisions[s.selected] < expense.provisions) return '兵糧不足';
+  return '';
+}
+
+function pay(s, expense) {
+  s.treasury[s.selected] -= expense.gold;
+  s.provisions[s.selected] -= expense.provisions;
+}
+
+export function trainingBlock(s) {
+  if (!holdings(s, s.selected).length) return '領地がありません';
+  if (s.pending) return '合戦中';
+  if (s.lastTrainingTurn === s.turn) return '今月は特訓済み';
+  return spendingBlock(s, training);
+}
+
+export function trainingOptions(player) {
+  return [...AB, ...(player.pitch ? pitchSkills : [])].map(skill => {
+    const batting = AB.includes(skill);
+    const current = (batting ? player.ratings : player.pitch)[skill];
+    const maximum = (batting ? player.potential : player.pitchPotential)[skill];
+    return {skill, current, after: Math.min(maximum, current + training.gain)};
+  });
+}
+
+export function trainPlayer(s, id, skill) {
+  const block = trainingBlock(s);
+  if (block) throw Error(block);
+  const player = s.players[id];
+  if (!player?.active || player.team !== s.selected) throw Error('自家の在籍選手を選んでください');
+  const option = trainingOptions(player).find(x => x.skill === skill);
+  if (!option || option.after <= option.current) throw Error('特訓で伸ばせる能力を選んでください');
+
+  pay(s, training);
+  const ratings = AB.includes(skill) ? player.ratings : player.pitch;
+  ratings[skill] = option.after;
+  s.lastTrainingTurn = s.turn;
+  s.log.unshift(`${player.name}が特訓 · ${skillLabels[skill]} ${option.current} → ${option.after}`);
+  return option;
+}
+
+export function preparationBlock(s) {
+  if (!s.pending || ![s.pending.attacker, s.pending.defender].includes(s.selected)) return '自家の合戦がありません';
+  if (s.pending.preparedFor) return 'この試合は支度済み';
+  return spendingBlock(s, preparation);
+}
+
+export function prepareGame(s) {
+  const block = preparationBlock(s);
+  if (block) throw Error(block);
+  pay(s, preparation);
+  s.pending.preparedFor = s.selected;
+}
+
+export function matchState(s) {
+  const team = s.pending?.preparedFor;
+  if (!team) return s;
+  const players = {...s.players};
+  for (const player of teamPlayers(s, team)) {
+    players[player.id] = {
+      ...player,
+      ratings: {...player.ratings, contact: Math.min(120, player.ratings.contact + preparation.bonus)},
+      pitch: player.pitch ? {...player.pitch, control: Math.min(120, player.pitch.control + preparation.bonus)} : null,
+    };
+  }
+  return {...s, players};
+}
+
 export const pairKey=(a,b)=>[a,b].sort().join('/');
 export const allied=(s,a,b)=>(s.alliances[pairKey(a,b)]??0)>s.turn;
 export function adjacent(s,id){const own=new Set(holdings(s,id).map(c=>c.id)),targets=new Set();for(const [a,b] of roads){if(own.has(a)&&!own.has(b))targets.add(b);if(own.has(b)&&!own.has(a))targets.add(a);}return s.castles.filter(c=>targets.has(c.id));}
 export const cost=c=>20+Math.ceil(c.defense/10);
 export const needed=c=>c.defense>=100?4:c.defense>=80?3:c.defense>=60?2:1;
-export function startWar(s,target,attacker=s.selected){const c=s.castles.find(c=>c.id===target);if(s.pending||(attacker===s.selected&&s.lastAttackTurn===s.turn)||!c||!adjacent(s,attacker).some(x=>x.id===target)||allied(s,attacker,c.owner)||s.treasury[attacker]<cost(c))throw Error('出陣できません');s.treasury[attacker]-=cost(c);if(attacker===s.selected)s.lastAttackTurn=s.turn;s.pending={target,attacker,defender:c.owner,need:needed(c),wins:[0,0],games:[],index:s.serial++};return s.pending;}
+export function attackBlock(s, castle, attacker = s.selected,
+    near = adjacent(s, attacker).some(c => c.id === castle?.id)) {
+  if (!castle || !near) return '自領と道でつながっていません';
+  if (allied(s, attacker, castle.owner)) return '同盟中';
+  if (s.pending) return '合戦中';
+  if (attacker === s.selected && s.lastAttackTurn === s.turn) return '今月は出陣済み';
+  if (s.treasury[attacker] < cost(castle)) return '資金不足';
+  return '';
+}
+
+export function startWar(s, target, attacker = s.selected) {
+  const castle = s.castles.find(c => c.id === target);
+  const block = attackBlock(s, castle, attacker);
+  if (block) throw Error(`出陣できません（${block}）`);
+  s.treasury[attacker] -= cost(castle);
+  if (attacker === s.selected) s.lastAttackTurn = s.turn;
+  s.pending = {target, attacker, defender: castle.owner, need: needed(castle),
+    wins: [0, 0], games: [], index: s.serial++};
+  return s.pending;
+}
 export function match(s){const w=s.pending;if(!w)throw Error('合戦なし');const n=w.games.length;return {away:n%2?w.defender:w.attacker,home:n%2?w.attacker:w.defender,round:n+1};}
-export function begin(s){return liveGame(s,match(s),s.pending.index);}
+export function begin(s, state = matchState(s)) {
+  return liveGame(state, match(s), s.pending.index);
+}
 function sum(dst,src){for(const k of ['b','p','f'])src[k].forEach((v,i)=>dst[k][i]+=v);}
-export function commit(s,g){const w=s.pending,m=match(s);if(!w||g.index!==w.index||g.teams[0]!==m.away||g.teams[1]!==m.home)throw Error('試合不一致');verifyGame(g);for(const [id,st] of Object.entries(g.stat)){sum(s.stats[id]??=empty(),st);sum(s.yearStats[id]??=empty(),st);}let winner=g.winner==null?null:g.teams[g.winner];if(winner)w.wins[winner===w.attacker?0:1]++;w.games.push({score:g.score,teams:g.teams,winner});s.last=g;const c=s.castles.find(c=>c.id===w.target);if(w.wins.includes(w.need)){let won=w.wins[0]===w.need;if(won){c.owner=w.attacker;s.treasury[w.attacker]+=Math.round(c.commerce/2);if(!holdings(s,w.defender).length){s.log.unshift(`${house(w.defender).name}が滅亡（家臣は在籍記録を保持）`);}}const summary={...w,won,year:s.year,month:s.month,castle:c.name};s.wars.unshift(summary);s.log.unshift(`${house(w.attacker).name} ${won?'攻略成功':'撤退'}：${c.name} ${w.wins.join('−')}`);s.pending=null;return summary;}w.index=s.serial++;return null;}
-export function quick(s){return commit(s,simulateGame(s,match(s),s.pending.index));}
+export function commit(s, game) {
+  const w = s.pending;
+  const m = match(s);
+  if (game.index !== w.index || game.teams[0] !== m.away || game.teams[1] !== m.home) {
+    throw Error('試合不一致');
+  }
+  verifyGame(game);
+  for (const [id, stats] of Object.entries(game.stat)) {
+    sum(s.stats[id] ??= empty(), stats);
+    sum(s.yearStats[id] ??= empty(), stats);
+  }
+  const winner = game.winner === null ? null : game.teams[game.winner];
+  if (winner) w.wins[winner === w.attacker ? 0 : 1]++;
+  const preparedFor = w.preparedFor;
+  w.games.push({score: game.score, teams: game.teams, winner, ...(preparedFor ? {preparedFor} : {})});
+  s.last = preparedFor ? {...game, preparedFor} : game;
+  delete w.preparedFor;
+
+  if (!w.wins.includes(w.need)) {
+    w.index = s.serial++;
+    return null;
+  }
+
+  const castle = s.castles.find(c => c.id === w.target);
+  const conquered = w.wins[0] === w.need;
+  const winningHouse = conquered ? w.attacker : w.defender;
+  const losingHouse = conquered ? w.defender : w.attacker;
+  if (conquered) {
+    castle.owner = w.attacker;
+    s.treasury[w.attacker] += Math.round(castle.commerce / 2);
+  }
+  const eliminated = !holdings(s, losingHouse).length;
+  const transfer = transferPlayer(s, losingHouse, winningHouse, w.index, eliminated);
+  if (eliminated) s.log.unshift(`${house(losingHouse).name}が滅亡`);
+  if (transfer.reserve) s.log.unshift(`${house(losingHouse).name}が${transfer.reserve.name}を補充`);
+  s.log.unshift(`${transfer.name}が${house(losingHouse).name}から${house(winningHouse).name}へ移籍`);
+  const summary = {...w, won: conquered, year: s.year, month: s.month, castle: castle.name, transfer};
+  s.wars.unshift(summary);
+  s.log.unshift(`${house(w.attacker).name} ${conquered ? '攻略成功' : '撤退'}：${castle.name} ${w.wins.join('−')}`);
+  s.pending = null;
+  return summary;
+}
+export function quick(s) {
+  return commit(s, simulateGame(matchState(s), match(s), s.pending.index));
+}
 export const investmentCost = 35;
 export const investments = [
   { id: 'farm', name: '開墾', label: '石高指数', field: 'koku', increase: 8, limit: c => c.fertility * 2 },
@@ -63,6 +217,7 @@ export function ally(s,id){if(s.pending||!adjacent(s,s.selected).some(c=>c.owner
 export function advance(s) {
   if (s.pending) throw Error('合戦中');
   if (!holdings(s, s.selected).length) throw Error('滅亡');
+  initializeProvisions(s);
   s.turn++;
   s.month++;
   if (s.month === 13) {
@@ -77,6 +232,7 @@ export function advance(s) {
     const cs = holdings(s, h.id);
     if (!cs.length) continue;
     s.treasury[h.id] += Math.round(cs.reduce((a, c) => a + c.koku * .12 + c.commerce * .15, 0));
+    s.provisions[h.id] += provisionIncome(s, h.id);
     const level = cs.reduce((a, c) => a + c.level, 0) / cs.length;
     const r = rng(hash(`${s.seed}/train/${s.turn}/${h.id}`));
     for (const p of Object.values(s.players).filter(p => p.team === h.id)) {

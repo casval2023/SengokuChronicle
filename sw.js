@@ -1,7 +1,7 @@
-const CACHE = 'sengoku-chronicle-v011';
+const CACHE = 'sengoku-chronicle-v012';
 const ASSETS = [
-  './', './index.html', './app.js?v=011', './style.css?v=011', './world.js',
-  './sengoku-engine.js?v=011', './engine.js?v=032e', './roster.js?v=030', './npb.js?v=030',
+  './', './index.html', './app.js?v=012', './style.css?v=012', './world.js',
+  './sengoku-engine.js?v=012', './sengoku-roster.js?v=012', './realm-ui.js?v=012', './engine.js?v=032e', './roster.js?v=030', './npb.js?v=030',
   './chronicle-events.js?v=032e', './chronicle-ui.js?v=032e', './chronicle-ui.css?v=032e',
   './manifest.json?v=011', './icon-192.png?v=011', './icon-512.png?v=011', './art-warlords.webp?v=011',
 ];
@@ -11,7 +11,10 @@ self.addEventListener('install', e => {
 });
 
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.delete('sengoku-chronicle-v01').then(() => self.clients.claim()));
+  e.waitUntil(Promise.all([
+    caches.delete('sengoku-chronicle-v01'),
+    caches.delete('sengoku-chronicle-v011'),
+  ]).then(() => self.clients.claim()));
 });
 
 self.addEventListener('fetch', e => {
